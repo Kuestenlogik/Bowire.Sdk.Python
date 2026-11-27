@@ -26,6 +26,7 @@ stdin/stdout to the Bowire host. This package hides the wire: subclass
 Ship the script + a ``sidecar.json`` manifest in a zip and install it
 with ``bowire plugin install --file my-plugin.zip``.
 """
+from ._channels import ChannelHandle
 from ._http import run_http
 from ._manual_entry import (
     ManualCallKind,
@@ -51,6 +52,7 @@ __version__ = "0.4.0"
 __all__ = [
     "SIDECAR_PROTOCOL_VERSION",
     "BowirePlugin",
+    "ChannelHandle",
     "FieldInfo",
     "InvokeResult",
     "ManualCallKind",

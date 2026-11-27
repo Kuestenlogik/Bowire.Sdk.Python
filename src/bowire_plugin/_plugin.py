@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Iterator
 
+from ._channels import ChannelHandle
 from ._manual_entry import ManualEntryForm
 from ._models import InvokeResult, PluginSetting, ServiceInfo
 from ._settings import Settings
@@ -95,9 +96,30 @@ class BowirePlugin:
         around the ``yield``."""
         return iter(())
 
+    def open_channel(
+        self,
+        server_url: str,
+        service: str,
+        method: str,
+        metadata: dict[str, str],
+        settings: Settings,
+        channel: ChannelHandle,
+    ) -> None:
+        """Open a duplex channel for a ``ClientStreaming`` or ``Duplex``
+        method: register handlers on ``channel`` (``on_message``,
+        ``on_close``), start whatever pushes frames, and return. The handle
+        lives on until either side closes it; keep it, and nothing else, to
+        send with later.
+
+        Raise to refuse the open; the host sees a failed open. Not
+        overriding this reports ``capabilities.channels: false``, so the host
+        never asks."""
+        raise NotImplementedError("open_channel not implemented by sidecar")
+
     def shutdown(self) -> None:
         """Optional cleanup hook, called once, when the sidecar itself
         stops: over stdio when the host sends ``shutdown`` or closes stdin,
-        over http when the server is stopped. A host that leaves an http sidecar does not
-        trigger it. Default: no-op."""
+        over http when the server is stopped. Every channel still open is
+        closed first. A host that leaves an http sidecar does not trigger
+        it. Default: no-op."""
         return

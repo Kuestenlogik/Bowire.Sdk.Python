@@ -12,17 +12,19 @@ runtime and the HTTP/SSE server (in ``_http``) both reuse it.
 
 Methods handled: initialize, ping, shutdown, discover, invoke,
 invokeStream (host-minted streamId in params; ack then emit
-``$/stream/data`` notifications + ``$/stream/end``).
+``$/stream/data`` notifications + ``$/stream/end``), and the duplex
+channels: openChannel (host-minted channelId), channel.send and
+channel.close, with ``$/channel/data`` and ``$/channel/closed`` going back.
 
 Every request belongs to a session (see ``_sessions``): over stdio there is
 one, the pipe; over http the transport passes the id the host sent. A stream
-belongs to the session that started it.
+or a channel belongs to the session that started it.
 
 The ``initialize`` reply carries ``protocolVersion`` +
 ``capabilities`` (#416), so the host knows which contract it is talking to
 and which calls it can skip.
 
-``discover`` / ``invoke`` / ``invokeStream`` params may carry a ``settings``
+``discover`` / ``invoke`` / ``invokeStream`` / ``openChannel`` params may carry a ``settings``
 object (Kuestenlogik/Bowire#693): the values set for the settings the plugin
 declared. Every call hands the plugin a fresh :class:`Settings` built from it,
 so a changed value applies from the next call on.
@@ -35,6 +37,7 @@ import threading
 from collections.abc import Callable
 from typing import Any, TextIO
 
+from ._channels import ChannelHandle, ChannelRefused, _ChannelRegistry
 from ._models import PluginSetting
 from ._plugin import BowirePlugin
 from ._sessions import SessionId, _SessionStreams, _Stream
@@ -44,6 +47,13 @@ from ._settings import Settings
 # and the session that owns the stream it is about, to whichever transport
 # is in play (stdout line / the SSE streams of that session).
 EmitFn = Callable[[dict[str, Any], SessionId], None]
+
+#: The error a ``channel.send`` or ``channel.close`` gets for a channel that
+#: is closed, never opened, or another session's; the host reads it as "not
+#: sent".
+ERR_CHANNEL_CLOSED = -32001
+#: The params of a request do not make a valid call.
+ERR_INVALID_PARAMS = -32602
 
 #: The sidecar wire-contract version this SDK speaks (#416). The host
 #: accepts a sidecar inside its supported range and refuses one outside it
@@ -61,17 +71,15 @@ def _capabilities(plugin: BowirePlugin) -> dict[str, bool]:
     ``[]``, ``invoke`` an "not implemented" result — so "did the author
     override it?" is the only honest answer to "can it do this?", and the
     host gets to stop asking questions whose answer is a stub.
-
-    ``channels`` is always ``False``: the Python SDK has no channel surface
-    at all, so the host's ``openChannel`` would round-trip to a method-not-
-    found every time an operator opened a duplex method.
+    ``channels: false`` short-circuits the host's ``openChannel`` without a
+    round-trip.
     """
     cls = type(plugin)
     return {
         "discover": cls.discover is not BowirePlugin.discover,
         "invoke": cls.invoke is not BowirePlugin.invoke,
         "invokeStream": cls.invoke_stream is not BowirePlugin.invoke_stream,
-        "channels": False,
+        "channels": cls.open_channel is not BowirePlugin.open_channel,
     }
 
 
@@ -96,6 +104,7 @@ class _Dispatcher:
         self._stop = threading.Event()
         self._stop_lock = threading.Lock()
         self._streams = _SessionStreams()
+        self._channels = _ChannelRegistry(emit)
         self._declared: list[PluginSetting] | None = None
 
     @property
@@ -122,20 +131,22 @@ class _Dispatcher:
             t.join(timeout=timeout)
 
     def end_session(self, session: SessionId) -> None:
-        """A host left: stop the streams its session owns. Every other
-        session runs on, and the plugin's ``shutdown`` hook does not run.
-        Ending a session twice is harmless."""
+        """A host left: stop the streams its session owns and close its
+        channels. Every other session runs on, and the plugin's ``shutdown``
+        hook does not run. Ending a session twice is harmless."""
         self._streams.end(session)
+        self._channels.close_session(session)
 
     def stop(self) -> None:
-        """The sidecar itself is stopping: stop every stream, then run the
-        plugin's ``shutdown`` hook. The hook runs once, however often this
-        is called."""
+        """The sidecar itself is stopping: stop every stream and close every
+        channel, then run the plugin's ``shutdown`` hook. The hook runs once,
+        however often this is called."""
         with self._stop_lock:
             if self._stop.is_set():
                 return
             self._stop.set()
         self._streams.end_all()
+        self._channels.close_all()
         self._plugin.shutdown()
 
     def handle(
@@ -152,6 +163,8 @@ class _Dispatcher:
             result, post = self._invoke_method(method, params, session)
         except _MethodNotFound:
             return (None if req_id is None else _err(req_id, -32601, f"method not found: {method}")), None
+        except _RpcError as ex:
+            return (None if req_id is None else _err(req_id, ex.code, str(ex))), None
         except Exception as ex:  # noqa: BLE001 — surface as JSON-RPC error, never crash the loop
             return (None if req_id is None else _err(req_id, -32000, f"{type(ex).__name__}: {ex}")), None
         reply = None if req_id is None else {"jsonrpc": "2.0", "id": req_id, "result": result}
@@ -217,7 +230,56 @@ class _Dispatcher:
 
             # ack now; the caller starts the pump after writing it
             return {"streamId": stream_id}, start_pump
+        if method == "openChannel":
+            return self._open_channel(params, session), None
+        if method == "channel.send":
+            channel = self._channel_of(params, session)
+            message = params.get("message")
+            # The host sends a string; anything else is passed on as its JSON.
+            channel._deliver(message if isinstance(message, str) else json.dumps(message))
+            return {}, None
+        if method == "channel.close":
+            channel = self._channel_of(params, session, open_only=False)
+            # A close that races one already under way from the plugin's
+            # side succeeds without a second round: it is ending either way.
+            channel._end()
+            return {}, None
         raise _MethodNotFound
+
+    def _open_channel(self, params: dict[str, Any], session: SessionId) -> dict[str, Any]:
+        if type(self._plugin).open_channel is BowirePlugin.open_channel:
+            raise _MethodNotFound
+        channel_id = params.get("channelId")
+        if not isinstance(channel_id, str) or not channel_id:
+            # Host-minted, like the streamId: the host subscribed to this id
+            # before it sent the request, so a made-up one reaches nobody.
+            raise _RpcError(ERR_INVALID_PARAMS, "openChannel needs the host's channelId")
+        try:
+            channel = self._channels.open(session, channel_id)
+        except ChannelRefused as ex:
+            raise _RpcError(ERR_INVALID_PARAMS, str(ex)) from ex
+        try:
+            self._plugin.open_channel(
+                params.get("serverUrl", ""),
+                params.get("service", ""),
+                params.get("method", ""),
+                dict(params.get("metadata") or {}),
+                self._call_settings(params),
+                channel,
+            )
+        except BaseException:
+            self._channels.discard(channel)
+            raise
+        return {"channelId": channel_id}
+
+    def _channel_of(
+        self, params: dict[str, Any], session: SessionId, *, open_only: bool = True
+    ) -> ChannelHandle:
+        channel_id = params.get("channelId")
+        channel = self._channels.get(session, channel_id) if isinstance(channel_id, str) else None
+        if channel is None or (open_only and channel.closed):
+            raise _RpcError(ERR_CHANNEL_CLOSED, f"channel {channel_id} is closed")
+        return channel
 
     def _pump_stream(
         self, stream_id: Any, params: dict[str, Any], session: SessionId, stream: _Stream
@@ -264,6 +326,14 @@ class _Dispatcher:
 
 class _MethodNotFound(Exception):
     pass
+
+
+class _RpcError(Exception):
+    """A JSON-RPC error with a code of its own."""
+
+    def __init__(self, code: int, message: str) -> None:
+        super().__init__(message)
+        self.code = code
 
 
 def _err(req_id: Any, code: int, message: str) -> dict[str, Any]:

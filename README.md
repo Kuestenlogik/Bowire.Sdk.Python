@@ -139,6 +139,39 @@ def manual_entry(self) -> ManualEntryForm:
   declares, and a `select` without options. `manual_entry_problems(form)`
   runs the same check.
 
+## Duplex channels
+
+A `ClientStreaming` or `Duplex` method is a channel: the workbench and the
+plugin send frames to each other until one side closes it. Override
+`open_channel`, register what happens to each frame, and return:
+
+```python
+from bowire_plugin import BowirePlugin, ChannelHandle
+
+class ChatPlugin(BowirePlugin):
+    id = "chat"
+
+    def open_channel(self, server_url, service, method, metadata, settings,
+                     channel: ChannelHandle) -> None:
+        channel.on_message(lambda message: channel.send(f"echo: {message}"))
+        channel.on_close(lambda: print("closed", channel.id))
+```
+
+- The runtime keys each channel by the id the host minted, so the handle is
+  all a plugin keeps; several channels can be open at once.
+- `on_message` handlers run in order, one frame at a time, so frames arrive
+  in the order the host sent them. A handler that does slow work hands it to
+  a thread of its own.
+- `send(message)` may be called from any thread, for as long as the channel
+  is open; it returns `False` once the channel has closed.
+- `close()` closes from the plugin's side. Whichever side closes, the
+  `on_close` handlers run once (they may still `send` a last frame), then
+  `$/channel/closed` ends the host's read stream.
+- Raising from `open_channel` refuses the open. Not overriding it reports
+  `capabilities.channels: false`, so the host never asks.
+- Over stdio, the host's `shutdown` and a closed stdin close every channel
+  before the plugin's `shutdown()` hook runs.
+
 ## Ship it
 
 Put the script next to a `sidecar.json` manifest:
@@ -220,13 +253,15 @@ a host sends an id of its own as the `Bowire-Session` header on every `POST`
 and on the SSE `GET`. The runtime handles all of it; a plugin sees no
 session.
 
-- A stream belongs to the session of the request that started it, and its
-  notifications go to the SSE streams of that session only. One host never
-  reads another host's frames.
+- A stream or a channel belongs to the session of the request that started
+  it, and its notifications go to the SSE streams of that session only. One
+  host never reads another host's frames. Two hosts may pick the same
+  channel id, and a `channel.send` or `channel.close` from another session
+  gets the same "channel is closed" error as an id never opened.
 - A session ends when its host sends `shutdown`, or when its last SSE stream
   closes (a host that crashed or lost the network). The session's streams
-  are stopped; every other session is served on. Ending a session twice is
-  harmless.
+  are stopped and its channels closed; every other session is served on.
+  Ending a session twice is harmless.
 - A stopped stream ends where it next yields: the value is dropped and the
   generator is closed, so cleanup in a `finally` or a `with` around the
   `yield` runs. A generator that is blocked waiting for its source is
@@ -239,7 +274,7 @@ session.
   the server stops.
 
 `run_http` stops on SIGTERM (what a container manager sends) or Ctrl-C, ends
-the SSE streams hosts hold open, stops every stream, runs the plugin's
+the SSE streams hosts hold open, stops every stream, closes every channel, runs the plugin's
 `shutdown()` hook, and returns 0. Pass `port=0` and `on_listening=` to let
 the OS pick a free port and learn which one it picked:
 
@@ -258,13 +293,14 @@ host, and CI runs both transports.
 | `discover(server_url, show_internal, settings)` | discovery | `list[ServiceInfo]` (empty = decline the URL) |
 | `invoke(server_url, service, method, json_messages, show_internal, metadata, settings)` | unary call | `InvokeResult` |
 | `invoke_stream(...)` | server-streaming call | iterator of JSON strings (each → one frame) |
+| `open_channel(server_url, service, method, metadata, settings, channel)` | client-streaming or duplex call | `None`; register handlers on the `ChannelHandle` |
 | `settings()` | once, for the `initialize` reply | `list[PluginSetting]` |
 | `manual_entry()` | for the `initialize` reply | `ManualEntryForm`, or `None` for no form |
 | `shutdown()` | once, when the sidecar stops: the host's `shutdown` or a closed stdin over stdio, the server stopping over http | `None` (cleanup hook) |
 
 Class attributes: `id` (required, matches the manifest), `name`, `icon_svg`.
 
-Models — `ServiceInfo`, `MethodInfo`, `MessageInfo`, `FieldInfo`, `InvokeResult`, `PluginSetting`, `SettingOption`, `ManualEntryForm`, `ManualCallKind`, `ManualField` — are dataclasses that serialize to the camelCase shapes the host expects. `Settings` is the per-call argument described under [Settings](#settings).
+Models — `ServiceInfo`, `MethodInfo`, `MessageInfo`, `FieldInfo`, `InvokeResult`, `PluginSetting`, `SettingOption`, `ManualEntryForm`, `ManualCallKind`, `ManualField` — are dataclasses that serialize to the camelCase shapes the host expects. `Settings` is the per-call argument described under [Settings](#settings); `ChannelHandle` is described under [Duplex channels](#duplex-channels).
 
 ## Example
 
@@ -291,7 +327,7 @@ workflow by hand with that tag.
 
 ## Not in scope
 
-Sidecars implement **protocols**, not host extensions (auth providers, UI widgets, mock emitters stay .NET). Full duplex channels (`open_channel`) are on the roadmap; today expose long-lived streams via `invoke_stream`.
+Sidecars implement **protocols**, not host extensions (auth providers, UI widgets, mock emitters stay .NET).
 
 ## License
 

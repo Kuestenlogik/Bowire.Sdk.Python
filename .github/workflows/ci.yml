@@ -43,7 +43,9 @@ jobs:
   # (Bowire >= 2.8, Kuestenlogik/Bowire#692), so the `python` setup-python puts
   # there is the one that runs the plugin. The script then starts the
   # workbench, sets the example's settings through the Settings dialog's own
-  # endpoint and checks the next invoke and stream use them (#4).
+  # endpoint and checks the next invoke and stream use them (#4), and opens the
+  # example's duplex chat method through the workbench, closing it once from
+  # each side (#11).
   #
   # Both transports (#8): over stdio the host spawns the sidecar; over http
   # the script starts it on its own, installs a manifest that points at it,

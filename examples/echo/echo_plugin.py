@@ -2,9 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """A minimal Bowire sidecar plugin in Python.
 
-Discovers one "Echo" service with two methods:
-  - echo   (Unary)          → echoes the request payload back
+Discovers one "Echo" service with three methods:
+  - echo   (Unary)           → echoes the request payload back
   - ticker (ServerStreaming) → streams a few ticks
+  - chat   (Duplex)          → echoes every frame back; a frame of
+                               ``{"close": true}`` ends the channel
 
 Three settings shape the answers, one of each kind the dialog renders as
 free input or a choice: ``prefix`` (string), ``letterCase`` (select) and
@@ -29,11 +31,13 @@ bit — it is a module the interpreter runs, on every platform alike.
 """
 from __future__ import annotations
 
+import json
 import sys
 from collections.abc import Iterator
 
 from bowire_plugin import (
     BowirePlugin,
+    ChannelHandle,
     InvokeResult,
     ManualCallKind,
     ManualEntryForm,
@@ -88,6 +92,8 @@ class EchoPlugin(BowirePlugin):
                 ManualCallKind("echo", "Unary", label="Echo", service="Echo", method="echo",
                                body_example='{"text": "hello"}'),
                 ManualCallKind("ticker", "ServerStreaming", label="Ticker", service="Echo", method="ticker"),
+                ManualCallKind("chat", "Duplex", label="Chat", service="Echo", method="chat",
+                               body_example='"hello"'),
             ]
         )
 
@@ -109,6 +115,13 @@ class EchoPlugin(BowirePlugin):
                         method_type="ServerStreaming",
                         server_streaming=True,
                     ),
+                    MethodInfo(
+                        "chat",
+                        full_name="Echo/chat",
+                        method_type="Duplex",
+                        client_streaming=True,
+                        server_streaming=True,
+                    ),
                 ],
             )
         ]
@@ -124,11 +137,8 @@ class EchoPlugin(BowirePlugin):
         settings: Settings,
     ) -> InvokeResult:
         payload = json_messages[0] if json_messages else ""
-        reply = f"{settings.get_str('prefix')}: {payload}"
-        if settings.get_str("letterCase") == "upper":
-            reply = reply.upper()
         return InvokeResult(
-            response=reply,
+            response=_echo(payload, settings),
             status="OK",
             metadata={"service": service, "method": method},
         )
@@ -145,6 +155,38 @@ class EchoPlugin(BowirePlugin):
     ) -> Iterator[str]:
         for i in range(1, max(settings.get_int("ticks"), 0) + 1):
             yield f'{{"tick":{i}}}'
+
+    def open_channel(
+        self,
+        server_url: str,
+        service: str,
+        method: str,
+        metadata: dict[str, str],
+        settings: Settings,
+        channel: ChannelHandle,
+    ) -> None:
+        # Duplex: register what happens to each frame and return. The handle
+        # is all the plugin keeps; the SDK routes the host's frames to it.
+        def on_message(message: str) -> None:
+            if _wants_close(message):
+                channel.close()
+            else:
+                channel.send(_echo(message, settings))
+
+        channel.on_message(on_message)
+
+
+def _echo(payload: str, settings: Settings) -> str:
+    reply = f"{settings.get_str('prefix')}: {payload}"
+    return reply.upper() if settings.get_str("letterCase") == "upper" else reply
+
+
+def _wants_close(message: str) -> bool:
+    try:
+        frame = json.loads(message)
+    except json.JSONDecodeError:
+        return False
+    return isinstance(frame, dict) and frame.get("close") is True
 
 
 def _main(argv: list[str]) -> int:

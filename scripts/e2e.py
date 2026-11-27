@@ -17,6 +17,11 @@ once with its declared defaults, sets its three settings through the same
 endpoint the Settings dialog uses, and calls again: the second answer has to
 carry the new values, from the same sidecar process, without a restart.
 
+Then the duplex channel (#11), which no CLI command drives: the example's
+``chat`` method is opened through the workbench's channel endpoints, frames go
+both ways with the settings applied, and it is closed once by the host and
+once by the plugin; a send after the plugin closed is refused.
+
 It is Python rather than shell so the same steps run on Linux and Windows:
 the manifest names its interpreter, and a manifest that only works on one
 platform is the failure this exists to catch.
@@ -208,9 +213,80 @@ def _manual_entry(base: str) -> None:
     if echo is None:
         raise SystemExit(f"the host serves no form for echo: {body}")
     kinds = [f"{k['id']}:{k['methodType']}" for k in echo.get("callKinds", [])]
-    if kinds != ["echo:Unary", "ticker:ServerStreaming"]:
+    if kinds != ["echo:Unary", "ticker:ServerStreaming", "chat:Duplex"]:
         raise SystemExit(f"the echo form carries the wrong call kinds: {kinds}")
     print("manual entry: the declared form is served", flush=True)
+
+
+class _Chat:
+    """One channel as the workbench drives it: frames in over POST
+    ``.../send``, frames out over the SSE stream at ``.../responses``, which
+    ends with a ``done`` event once the sidecar says ``$/channel/closed``."""
+
+    def __init__(self, base: str, query: str) -> None:
+        self._base, self._query = base, query
+        opened = json.loads(_request("POST", f"{base}/api/channel/open?{query}",
+                                     {"protocol": "echo", "service": "Echo", "method": "Echo/chat"}))
+        self.id = opened["channelId"]
+        self.frames: list[str] = []
+        self._error: BaseException | None = None
+        # Subscribed before anything is sent: the host subscribed to the id
+        # before it opened the channel, so nothing from here on is lost.
+        self._reader = threading.Thread(target=self._read, daemon=True)
+        self._reader.start()
+
+    def _url(self, path: str) -> str:
+        return f"{self._base}/api/channel/{self.id}/{path}?{self._query}"
+
+    def _read(self) -> None:
+        try:
+            for event in _sse_data(self._url("responses")):
+                self.frames.append(str(event.get("data")))
+        except BaseException as ex:  # noqa: BLE001 — handed to the main thread in done()
+            self._error = ex
+
+    def send(self, message: str) -> bool:
+        """Whether the host took the frame and the sidecar accepted it."""
+        try:
+            reply = json.loads(_request("POST", self._url("send"), {"message": message}))
+        except urllib.error.HTTPError as ex:
+            print(f"< {ex.code}", flush=True)
+            return False
+        return bool(reply.get("sent"))
+
+    def close(self) -> None:
+        _request("POST", self._url("close"), {})
+
+    def done(self) -> list[str]:
+        """The frames that came back, once the host has ended the stream —
+        the signal that the channel is closed on both sides."""
+        self._reader.join()
+        if self._error is not None:
+            raise SystemExit(f"channel {self.id}: {self._error}")
+        print(f"< {self.frames}", flush=True)
+        return self.frames
+
+
+def _chat(base: str, query: str) -> None:
+    """#11: a duplex method end to end, closed once from each side. The
+    settings set before still apply, so openChannel received them too."""
+    by_host = _Chat(base, query)
+    for text in ("hello", "again"):
+        if not by_host.send(text):
+            raise SystemExit(f"the sidecar did not accept {text!r}")
+    by_host.close()
+    if by_host.done() != ["FROM-E2E: HELLO", "FROM-E2E: AGAIN"]:
+        raise SystemExit("the chat frames did not come back in order with the settings applied")
+    print("channels: open, send both ways, close from the host", flush=True)
+
+    by_plugin = _Chat(base, query)
+    by_plugin.send("ping")
+    by_plugin.send('{"close": true}')
+    if by_plugin.done() != ["FROM-E2E: PING"]:
+        raise SystemExit("closed from the plugin: the frame before the close did not come back")
+    if by_plugin.send("anyone?"):
+        raise SystemExit("a send after the plugin closed the channel was accepted")
+    print("channels: closed from the plugin, a later send refused", flush=True)
 
 
 def _settings_round_trip(bowire: str, plugin_dir: Path, storage: Path,
@@ -257,6 +333,8 @@ def _settings_round_trip(bowire: str, plugin_dir: Path, storage: Path,
             raise SystemExit("invoke did not see the settings set for it")
         if ticks() != 2:
             raise SystemExit("invokeStream did not see the settings set for it")
+
+        _chat(base, query)
 
         _manual_entry(base)
         if sidecar is not None:
