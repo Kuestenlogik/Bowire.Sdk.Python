@@ -18,9 +18,15 @@ endpoint the Settings dialog uses, and calls again: the second answer has to
 carry the new values, from the same sidecar process, without a restart.
 
 Then the duplex channel (#11), which no CLI command drives: the example's
-``chat`` method is opened through the workbench's channel endpoints, frames go
-both ways with the settings applied, and it is closed once by the host and
-once by the plugin; a send after the plugin closed is refused.
+``chat`` method is opened over the workbench's channel WebSocket
+(``bowire.invoke.v1``), frames go both ways with the settings applied, and it
+is closed once by the host and once by the plugin; when the plugin closes, the
+host ends the call by itself.
+
+Calls go through ``bowire.invoke.v1`` (Bowire >= 2.14): ``POST /api/v1/invoke``,
+``POST /api/v1/invoke:stream`` (line-delimited JSON) and the WebSocket at
+``/api/v1/channel``. The script stays on the standard library, so the
+WebSocket is a minimal RFC 6455 client of its own (text frames, ping, close).
 
 It is Python rather than shell so the same steps run on Linux and Windows:
 the manifest names its interpreter, and a manifest that only works on one
@@ -41,14 +47,16 @@ it is stopped while the host is still connected, and has to exit cleanly.
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import json
 import os
 import re
 import signal
+import socket
 import subprocess
 import sys
 import threading
-import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
@@ -177,38 +185,108 @@ def _request(method: str, url: str, body: Any = None) -> bytes:
     return payload
 
 
-def _sse_data(url: str) -> Iterator[dict[str, Any]]:
-    """Yield the ``data:`` frames of an SSE stream until its ``done`` event."""
-    print(f"> GET {url}", flush=True)
-    with _HTTP.open(url, timeout=60) as resp:
-        event = "message"
-        for raw in resp:
-            line = raw.decode("utf-8").rstrip("\r\n")
-            if line.startswith("event:"):
-                event = line[6:].strip()
-            elif line.startswith("data:"):
-                if event == "done":
-                    return
-                if event == "error":
-                    raise SystemExit(f"stream failed: {line[5:].strip()}")
-                yield json.loads(line[5:])
-            elif not line:
-                event = "message"
-    raise SystemExit("stream ended without its done event")
+def _stream_frames(url: str, body: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    """Yield the frames of ``POST .../invoke:stream``: line-delimited JSON,
+    a ``traceId`` line first, then one ``frame`` per line. A clean stream
+    simply ends; a failure after frames ends with a google.rpc.Status line."""
+    req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST",
+                                 headers={"Content-Type": "application/json"})
+    print(f"> POST {url}", flush=True)
+    with _HTTP.open(req, timeout=60) as resp:
+        lines = (json.loads(raw) for raw in resp if raw.strip())
+        first = next(lines, None)
+        if first is None or "traceId" not in first:
+            raise SystemExit(f"the stream did not start with its traceId line: {first}")
+        for line in lines:
+            if "frame" not in line:
+                raise SystemExit(f"stream failed: {line}")
+            yield line["frame"]
+
+
+_WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+class _WebSocket:
+    """A minimal RFC 6455 client, just what the channel needs: text frames
+    out (masked, as a client must), text and close frames in, pings
+    answered. Blocking and single-threaded — the channel is a handshake of
+    one message out, replies in."""
+
+    def __init__(self, url: str) -> None:
+        parts = urllib.parse.urlsplit(url)
+        assert parts.hostname is not None and parts.port is not None
+        print(f"> WebSocket {url}", flush=True)
+        self._sock = socket.create_connection((parts.hostname, parts.port), timeout=60)
+        self._in = self._sock.makefile("rb")
+        key = base64.b64encode(os.urandom(16)).decode()
+        target = parts.path + (f"?{parts.query}" if parts.query else "")
+        self._sock.sendall((f"GET {target} HTTP/1.1\r\nHost: {parts.netloc}\r\n"
+                            "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                            f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n")
+                           .encode())
+        status = self._in.readline().decode("latin-1").strip()
+        headers: dict[str, str] = {}
+        while (line := self._in.readline()) not in (b"\r\n", b""):
+            name, _, value = line.decode("latin-1").partition(":")
+            headers[name.strip().lower()] = value.strip()
+        accept = base64.b64encode(hashlib.sha1((key + _WS_GUID).encode()).digest()).decode()
+        if status.split(" ")[1:2] != ["101"] or headers.get("sec-websocket-accept") != accept:
+            raise SystemExit(f"the channel WebSocket was not accepted: {status}")
+
+    def _exact(self, n: int) -> bytes:
+        data = self._in.read(n)
+        if len(data) != n:
+            raise SystemExit("the channel WebSocket dropped without a close frame")
+        return data
+
+    def _write(self, opcode: int, payload: bytes) -> None:
+        size = len(payload)
+        if size < 126:
+            header = bytes([0x80 | opcode, 0x80 | size])
+        elif size < 1 << 16:
+            header = bytes([0x80 | opcode, 0x80 | 126]) + size.to_bytes(2, "big")
+        else:
+            header = bytes([0x80 | opcode, 0x80 | 127]) + size.to_bytes(8, "big")
+        mask = os.urandom(4)
+        self._sock.sendall(header + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
+
+    def send(self, message: dict[str, Any]) -> None:
+        self._write(0x1, json.dumps(message).encode())
+
+    def receive(self) -> dict[str, Any] | int:
+        """The next text message as JSON, or the close code once the server
+        closed — answered with a close frame, after which the socket is
+        shut."""
+        message = b""
+        while True:
+            head = self._exact(2)
+            fin, opcode, size = head[0] & 0x80, head[0] & 0x0F, head[1] & 0x7F
+            if head[1] & 0x80:
+                raise SystemExit("the server masked a WebSocket frame")
+            if size == 126:
+                size = int.from_bytes(self._exact(2), "big")
+            elif size == 127:
+                size = int.from_bytes(self._exact(8), "big")
+            payload = self._exact(size)
+            if opcode == 0x8:
+                code = int.from_bytes(payload[:2], "big") if len(payload) >= 2 else 1005
+                self._write(0x8, payload[:2])
+                self._sock.close()
+                return code
+            if opcode == 0x9:
+                self._write(0xA, payload)
+                continue
+            if opcode in (0x1, 0x0):
+                message += payload
+                if fin:
+                    parsed: dict[str, Any] = json.loads(message)
+                    return parsed
 
 
 def _manual_entry(base: str) -> None:
     """Kuestenlogik/Bowire#1003: the host serves the form the example
-    declares. A host before Bowire 2.11 has no ManualEntry service (404);
-    CI installs the latest released tool, so there that is a note until 2.11
-    is out."""
-    try:
-        body = json.loads(_request("GET", f"{base}/api/v1/manual-entry-forms?pageSize=200"))
-    except urllib.error.HTTPError as ex:
-        if ex.code == 404:
-            print("manual entry: skipped, this host predates Bowire 2.11", flush=True)
-            return
-        raise
+    declares."""
+    body = json.loads(_request("GET", f"{base}/api/v1/manual-entry-forms?pageSize=200"))
     echo = next((f for f in body.get("forms", []) if f.get("protocol") == "echo"), None)
     if echo is None:
         raise SystemExit(f"the host serves no form for echo: {body}")
@@ -219,74 +297,89 @@ def _manual_entry(base: str) -> None:
 
 
 class _Chat:
-    """One channel as the workbench drives it: frames in over POST
-    ``.../send``, frames out over the SSE stream at ``.../responses``, which
-    ends with a ``done`` event once the sidecar says ``$/channel/closed``."""
+    """One channel as the workbench drives it: a WebSocket at
+    ``/api/v1/channel``, opened by its first message. Every ``send`` is
+    acknowledged with ``sent``; the plugin's answers arrive as ``frame``
+    messages in between; the call ends with ``done`` and close code 1000
+    once the plugin has ended its stream."""
 
-    def __init__(self, base: str, query: str) -> None:
-        self._base, self._query = base, query
-        opened = json.loads(_request("POST", f"{base}/api/channel/open?{query}",
-                                     {"protocol": "echo", "service": "Echo", "method": "Echo/chat"}))
-        self.id = opened["channelId"]
+    def __init__(self, base: str, scope: str) -> None:
+        self._ws = _WebSocket("ws" + base.removeprefix("http") + f"/api/v1/channel?{scope}")
         self.frames: list[str] = []
-        self._error: BaseException | None = None
-        # Subscribed before anything is sent: the host subscribed to the id
-        # before it opened the channel, so nothing from here on is lost.
-        self._reader = threading.Thread(target=self._read, daemon=True)
-        self._reader.start()
+        self._sent = 0
+        call = {"serverUrl": _SERVER_URL, "protocol": "echo", "service": "Echo",
+                "method": "Echo/chat"}
+        self._ws.send({"open": {"call": call, "methodType": "Duplex"}})
+        opened = self._next()
+        if opened.get("opened") != {"clientStreaming": True, "serverStreaming": True}:
+            raise SystemExit(f"the channel did not open as duplex: {opened}")
 
-    def _url(self, path: str) -> str:
-        return f"{self._base}/api/channel/{self.id}/{path}?{self._query}"
+    def _next(self) -> dict[str, Any]:
+        """The next message that is not a frame; frames are collected."""
+        while True:
+            message = self._ws.receive()
+            if isinstance(message, int):
+                raise SystemExit(f"the channel closed early with code {message}")
+            if "code" in message:
+                raise SystemExit(f"the channel failed: {message}")
+            if "frame" not in message:
+                print(f"< {message}", flush=True)
+                return message
+            self.frames.append(str(message["frame"].get("data")))
 
-    def _read(self) -> None:
-        try:
-            for event in _sse_data(self._url("responses")):
-                self.frames.append(str(event.get("data")))
-        except BaseException as ex:  # noqa: BLE001 — handed to the main thread in done()
-            self._error = ex
+    def send(self, message: str) -> None:
+        """Send a frame and wait for the host's acknowledgement."""
+        self._ws.send({"send": message})
+        self._sent += 1
+        ack = self._next()
+        if int(ack.get("sent", {}).get("sequence", 0)) != self._sent:
+            raise SystemExit(f"send {self._sent} was not acknowledged: {ack}")
 
-    def send(self, message: str) -> bool:
-        """Whether the host took the frame and the sidecar accepted it."""
-        try:
-            reply = json.loads(_request("POST", self._url("send"), {"message": message}))
-        except urllib.error.HTTPError as ex:
-            print(f"< {ex.code}", flush=True)
-            return False
-        return bool(reply.get("sent"))
+    def send_last(self, message: str) -> None:
+        """Send a frame that makes the plugin close: the call may end before
+        the host acknowledges it, so no ``sent`` is awaited."""
+        self._ws.send({"send": message})
 
     def close(self) -> None:
-        _request("POST", self._url("close"), {})
+        """Half-close: no more sends; the plugin's answers run out."""
+        self._ws.send({"close": True})
 
     def done(self) -> list[str]:
-        """The frames that came back, once the host has ended the stream —
-        the signal that the channel is closed on both sides."""
-        self._reader.join()
-        if self._error is not None:
-            raise SystemExit(f"channel {self.id}: {self._error}")
+        """The frames that came back, once the host has ended the call with
+        ``done`` and close code 1000 — the channel is closed on both sides."""
+        message = self._next()
+        # The acknowledgement of a send_last frame, if it won the race.
+        if message.get("sent", {}).get("sequence") == self._sent + 1:
+            message = self._next()
+        done = message.get("done")
+        if done is None or int(done.get("sentCount", 0)) < self._sent:
+            raise SystemExit(f"the channel did not end with done after {self._sent} sends")
+        code = self._ws.receive()
+        if code != 1000:
+            raise SystemExit(f"the channel did not close normally: {code}")
         print(f"< {self.frames}", flush=True)
         return self.frames
 
 
-def _chat(base: str, query: str) -> None:
+def _chat(base: str, scope: str) -> None:
     """#11: a duplex method end to end, closed once from each side. The
     settings set before still apply, so openChannel received them too."""
-    by_host = _Chat(base, query)
+    by_host = _Chat(base, scope)
     for text in ("hello", "again"):
-        if not by_host.send(text):
-            raise SystemExit(f"the sidecar did not accept {text!r}")
+        by_host.send(text)
     by_host.close()
     if by_host.done() != ["FROM-E2E: HELLO", "FROM-E2E: AGAIN"]:
         raise SystemExit("the chat frames did not come back in order with the settings applied")
     print("channels: open, send both ways, close from the host", flush=True)
 
-    by_plugin = _Chat(base, query)
+    # The client never half-closes here: the plugin's close alone ends the
+    # call, so the channel cannot outlive it and nothing can be sent into it.
+    by_plugin = _Chat(base, scope)
     by_plugin.send("ping")
-    by_plugin.send('{"close": true}')
+    by_plugin.send_last('{"close": true}')
     if by_plugin.done() != ["FROM-E2E: PING"]:
         raise SystemExit("closed from the plugin: the frame before the close did not come back")
-    if by_plugin.send("anyone?"):
-        raise SystemExit("a send after the plugin closed the channel was accepted")
-    print("channels: closed from the plugin, a later send refused", flush=True)
+    print("channels: closed from the plugin, the host ended the call", flush=True)
 
 
 def _settings_round_trip(bowire: str, plugin_dir: Path, storage: Path,
@@ -296,27 +389,31 @@ def _settings_round_trip(bowire: str, plugin_dir: Path, storage: Path,
     try:
         # The workspace scope every per-workspace endpoint reads; an explicit
         # storage root keeps the values out of the runner's ~/.bowire.
-        scope = {"workspaceId": "e2e", "storageRoot": str(storage)}
-        query = urllib.parse.urlencode({"serverUrl": _SERVER_URL, **scope})
+        scope = urllib.parse.urlencode({"workspaceId": "e2e", "storageRoot": str(storage)})
+        query = urllib.parse.urlencode({"serverUrl": _SERVER_URL}) + "&" + scope
 
         services = json.loads(_request("GET", f"{base}/api/services?{query}"))
         if not any(s.get("name") == "Echo" for s in services):
             raise SystemExit(f"workbench discovery found no Echo service: {services}")
 
+        def call(method: str, message: str) -> dict[str, Any]:
+            return {"serverUrl": _SERVER_URL, "protocol": "echo", "service": "Echo",
+                    "method": method, "messages": [message]}
+
         def echo() -> str:
-            body = {"protocol": "echo", "service": "Echo", "method": "Echo/echo",
-                    "messages": ["ping"]}
-            reply = json.loads(_request("POST", f"{base}/api/invoke?{query}", body))
+            reply = json.loads(_request("POST", f"{base}/api/v1/invoke?{scope}",
+                                        call("Echo/echo", "ping")))
             print(f"< {reply.get('response')!r}", flush=True)
             return str(reply.get("response"))
 
         def ticks() -> int:
-            stream = urllib.parse.urlencode({"protocol": "echo", "service": "Echo",
-                                             "method": "Echo/ticker", "messages": '["{}"]',
-                                             "serverUrl": _SERVER_URL, **scope})
-            count = sum(1 for _ in _sse_data(f"{base}/api/invoke/stream?{stream}"))
-            print(f"< {count} ticks", flush=True)
-            return count
+            frames = list(_stream_frames(f"{base}/api/v1/invoke:stream?{scope}",
+                                         call("Echo/ticker", "{}")))
+            # index 0 is a proto default and may be left out.
+            if [int(f.get("index", 0)) for f in frames] != list(range(len(frames))):
+                raise SystemExit(f"the stream's frames are not indexed in order: {frames}")
+            print(f"< {len(frames)} ticks", flush=True)
+            return len(frames)
 
         # Nobody has set anything yet: the declared defaults answer.
         if echo() != "echo: ping":
@@ -325,8 +422,8 @@ def _settings_round_trip(bowire: str, plugin_dir: Path, storage: Path,
             raise SystemExit("before any setting was set, the ticker did not stream 5 ticks")
 
         for key, value in (("prefix", "from-e2e"), ("letterCase", "upper"), ("ticks", "2")):
-            _request("PUT", f"{base}/api/plugins/settings/echo/{key}?"
-                     + urllib.parse.urlencode(scope), {"value": value})
+            _request("PUT", f"{base}/api/plugins/settings/echo/{key}?{scope}",
+                     {"value": value})
 
         # Same sidecar process, new values: they travel with each call.
         if echo() != "FROM-E2E: PING":
@@ -334,7 +431,7 @@ def _settings_round_trip(bowire: str, plugin_dir: Path, storage: Path,
         if ticks() != 2:
             raise SystemExit("invokeStream did not see the settings set for it")
 
-        _chat(base, query)
+        _chat(base, scope)
 
         _manual_entry(base)
         if sidecar is not None:
