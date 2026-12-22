@@ -316,6 +316,11 @@ Or install it into a real Bowire host, discover through it, and round-trip its s
 python scripts/e2e.py --bowire "$(command -v bowire)" --work "$(mktemp -d)"
 ```
 
+CI runs these checks on every push and pull request, after every Bowire
+release (Bowire's release workflow sends `bowire-released` to repos tagged
+`bowire-cascade`) and every Monday, so a host change that breaks the
+sidecar contract shows up without a change here.
+
 ## Releasing
 
 Pushing a tag `vX.Y.Z` that matches `version` in `pyproject.toml` publishes
